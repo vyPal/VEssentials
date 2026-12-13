@@ -1,7 +1,10 @@
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::{
+    path::Path,
+    sync::{LazyLock, Mutex, MutexGuard, OnceLock},
+};
 
 use pumpkin_plugin_api::{Context, Plugin, PluginMetadata};
-use tracing::*;
+use tracing::{error, info};
 
 use crate::{
     commands::{afk, fly, gamemode, home, teleport},
@@ -50,7 +53,7 @@ impl Plugin for VEssentials {
     }
 
     async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
-        load_data(&context);
+        load_data(Path::new(&context.get_data_folder()))?;
         afk::register(&context).await?;
         fly::register(&context).await?;
         gamemode::register(&context).await?;
@@ -60,9 +63,8 @@ impl Plugin for VEssentials {
         Ok(())
     }
 
-    async fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
-        save_data(&context)?;
-        Ok(())
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+        save_data().inspect_err(|err| error!("{err}"))
     }
 }
 
