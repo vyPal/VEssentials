@@ -1,38 +1,34 @@
 use pumpkin_plugin_api::{
-    Context,
-    command::{Command, CommandError, CommandNode},
-    command_wit::Arg,
+    Context, Server, TextComponent,
+    command::{
+        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,
+        StringType,
+    },
     commands::CommandHandler,
-    common::NamedColor,
-    permission::{Permission, PermissionDefault, PermissionLevel},
-    text::TextComponent,
+    common::Position,
+    permission::{Permission, PermissionDefault},
+    text::NamedColor,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{config, state};
+use super::{require_player, teleport::teleport_to};
+use crate::i18n::{ENGLISH, Language};
+use crate::{config, state, utils::state::SavedWorld};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
 pub struct PlayerHome {
     pub name: String,
+    #[serde(default)]
     pub owner: String,
-    pub location: (f64, f64, f64),
-}
-
-impl Default for PlayerHome {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owner: String::new(),
-            location: (0.0, 0.0, 0.0),
-        }
-    }
+    pub location: Position,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<SavedWorld>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HomesConfig {
-    pub max_homes: i32,
+    pub max_homes: usize,
 }
 
 impl Default for HomesConfig {
@@ -41,307 +37,160 @@ impl Default for HomesConfig {
     }
 }
 
-const HOME_NAME_ARG: &str = "HOME_NAME";
+const HOME_NAME_ARG: &str = "home_name";
 
-struct SetHomeCommand;
-impl CommandHandler for SetHomeCommand {
-    async fn handle(
-        &self,
-        sender: pumpkin_plugin_api::command::CommandSender,
-        _server: pumpkin_plugin_api::Server,
-        args: pumpkin_plugin_api::command::ConsumedArgs,
-    ) -> pumpkin_plugin_api::Result<i32, CommandError> {
-        if !sender.is_player() {
-            let text = TextComponent::text("You must be a player to use /sethome")
-                .color_named(NamedColor::Red);
-            sender.send_message(text);
-            return Err(CommandError::InvalidRequirement);
-        }
-
-        let player = sender.as_player().unwrap();
-        let player_name = player.get_name();
-        let home_name = if let Arg::Simple(name) = args.get_value(HOME_NAME_ARG) {
-            if name.is_empty() {
-                "home".to_string()
-            } else {
-                name.clone()
-            }
+fn save_homes(owner: &str, homes: Vec<PlayerHome>, lang: &Language) -> Result<(), CommandError> {
+    let mut state = state();
+    let previous = state.player_homes.insert(owner.to_owned(), homes);
+    if let Err(err) = state.save() {
+        if let Some(previous) = previous {
+            state.player_homes.insert(owner.to_owned(), previous);
         } else {
-            "home".to_string()
-        };
+            state.player_homes.remove(owner);
+        }
+        drop(state);
+        tracing::error!("Could not save homes: {err}");
+        return Err(lang.error("home.save_failed"));
+    }
+    Ok(())
+}
 
-        let max_homes = config().homes.max_homes;
+#[derive(Clone, Copy)]
+enum HomeCommand {
+    Set,
+    Delete,
+    List,
+    Go,
+}
 
-        {
-            let mut state = state();
-            let player_homes = state
-                .player_homes
-                .entry(player_name.clone())
-                .or_insert_with(Vec::new);
-
-            // Check if we're at max homes and this is a new home
-            if player_homes.len() >= max_homes as usize
-                && !player_homes.iter().any(|h| h.name == home_name)
-            {
-                let msg = format!(
-                    "You have reached the maximum number of homes ({})",
-                    max_homes
-                );
-                let text = TextComponent::text(&msg).color_named(NamedColor::Red);
-                return Err(CommandError::CommandFailed(text));
-            }
-
-            let pos = player.get_position();
-            let new_home = PlayerHome {
-                name: home_name.clone(),
-                owner: player_name.clone(),
-                location: (pos.0, pos.1, pos.2),
-            };
-
-            // Update existing home or add new one
-            if let Some(index) = player_homes.iter().position(|h| h.name == home_name) {
-                player_homes[index] = new_home;
-            } else {
-                player_homes.push(new_home);
-            }
-
-            let msg = format!("Home '{}' set!", home_name);
-            let text = TextComponent::text(&msg).color_named(NamedColor::Green);
-            player.send_system_message(text, false);
-            Ok(0)
+impl HomeCommand {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Set => "sethome",
+            Self::Delete => "delhome",
+            Self::List => "listhomes",
+            Self::Go => "home",
         }
     }
 }
 
-struct DelHomeCommand;
-impl CommandHandler for DelHomeCommand {
-    async fn handle(
-        &self,
-        sender: pumpkin_plugin_api::command::CommandSender,
-        _server: pumpkin_plugin_api::Server,
-        args: pumpkin_plugin_api::command::ConsumedArgs,
-    ) -> pumpkin_plugin_api::Result<i32, CommandError> {
-        if !sender.is_player() {
-            let text = TextComponent::text("You must be a player to use /delhome")
-                .color_named(NamedColor::Red);
-            sender.send_message(text);
-            return Err(CommandError::InvalidRequirement);
-        }
-
-        let player = sender.as_player().unwrap();
-        let player_name = player.get_name();
-        let home_name = if let Arg::Simple(name) = args.get_value(HOME_NAME_ARG) {
-            if name.is_empty() {
-                "home".to_string()
-            } else {
-                name.clone()
-            }
-        } else {
-            "home".to_string()
-        };
-
-        {
-            let mut state = state();
-            if let Some(homes) = state.player_homes.get_mut(&player_name) {
-                if let Some(index) = homes.iter().position(|h| h.name == home_name) {
-                    homes.remove(index);
-                    let msg = format!("Home '{}' deleted!", home_name);
-                    let text = TextComponent::text(&msg).color_named(NamedColor::Green);
-                    player.send_system_message(text, false);
-                    Ok(0)
-                } else {
-                    let msg = format!("Home '{}' not found!", home_name);
-                    let text = TextComponent::text(&msg).color_named(NamedColor::Red);
-                    Err(CommandError::CommandFailed(text))
-                }
-            } else {
-                let text = TextComponent::text("You have no homes!").color_named(NamedColor::Red);
-                Err(CommandError::CommandFailed(text))
-            }
-        }
-    }
-}
-
-struct ListHomesCommand;
-impl CommandHandler for ListHomesCommand {
-    async fn handle(
-        &self,
-        sender: pumpkin_plugin_api::command::CommandSender,
-        _server: pumpkin_plugin_api::Server,
-        _args: pumpkin_plugin_api::command::ConsumedArgs,
-    ) -> pumpkin_plugin_api::Result<i32, CommandError> {
-        if !sender.is_player() {
-            let text = TextComponent::text("You must be a player to use /listhomes")
-                .color_named(NamedColor::Red);
-            sender.send_message(text);
-            return Err(CommandError::InvalidRequirement);
-        }
-
-        let player = sender.as_player().unwrap();
-        let player_name = player.get_name();
-
-        {
-            let state = state();
-            if let Some(homes) = state.player_homes.get(&player_name) {
-                if homes.is_empty() {
-                    let text =
-                        TextComponent::text("You have no homes!").color_named(NamedColor::Yellow);
-                    player.send_system_message(text, false);
-                } else {
-                    let text = TextComponent::text("Your homes:").color_named(NamedColor::Green);
-                    player.send_system_message(text, false);
-
-                    for home in homes {
-                        let msg = format!(
-                            "  - {} (x: {:.1}, y: {:.1}, z: {:.1})",
-                            home.name, home.location.0, home.location.1, home.location.2
-                        );
-                        let home_text = TextComponent::text(&msg).color_named(NamedColor::Gray);
-                        player.send_system_message(home_text, false);
-                    }
-                }
-                Ok(0)
-            } else {
-                let text =
-                    TextComponent::text("You have no homes!").color_named(NamedColor::Yellow);
-                player.send_system_message(text, false);
-                Ok(0)
-            }
-        }
-    }
-}
-
-struct HomeCommand;
 impl CommandHandler for HomeCommand {
     async fn handle(
         &self,
-        sender: pumpkin_plugin_api::command::CommandSender,
-        _server: pumpkin_plugin_api::Server,
-        args: pumpkin_plugin_api::command::ConsumedArgs,
-    ) -> pumpkin_plugin_api::Result<i32, CommandError> {
-        if !sender.is_player() {
-            let text = TextComponent::text("You must be a player to use /home")
-                .color_named(NamedColor::Red);
-            sender.send_message(text);
-            return Err(CommandError::InvalidRequirement);
-        }
-
-        let player = sender.as_player().unwrap();
-        let player_name = player.get_name();
-        let home_name = if let Arg::Simple(name) = args.get_value(HOME_NAME_ARG) {
-            if name.is_empty() {
-                "home".to_string()
-            } else {
-                name.clone()
+        sender: CommandSender,
+        server: Server,
+        args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        let player = require_player(&sender, self.name())?;
+        let lang = Language::player(&player);
+        let owner = player.get_name();
+        let name = match args.get_value(HOME_NAME_ARG) {
+            Arg::Simple(value) if !value.is_empty() => value,
+            _ => "home".into(),
+        };
+        // Teleporting fires another event that updates the shared state.
+        let mut homes = state()
+            .player_homes
+            .get(&owner)
+            .cloned()
+            .unwrap_or_default();
+        let index = homes.iter().position(|home| home.name == name);
+        let find = || {
+            index.ok_or_else(|| {
+                if homes.is_empty() {
+                    lang.error("home.empty")
+                } else {
+                    lang.error_with("home.not_found", &[("name", &name)])
+                }
+            })
+        };
+        let message = match self {
+            Self::Set => {
+                let limit = config().homes.max_homes;
+                if index.is_none() && homes.len() >= limit {
+                    return Err(lang.error_with("home.limit", &[("limit", &limit.to_string())]));
+                }
+                let home = PlayerHome {
+                    name: name.clone(),
+                    owner: owner.clone(),
+                    location: player.get_position(),
+                    world: Some(SavedWorld::of(&player.get_world())),
+                };
+                if let Some(index) = index {
+                    homes[index] = home;
+                } else {
+                    homes.push(home);
+                }
+                save_homes(&owner, homes, &lang)?;
+                lang.format("home.set", &[("name", &name)])
             }
-        } else {
-            "home".to_string()
+            Self::Delete => {
+                let index = find()?;
+                homes.remove(index);
+                save_homes(&owner, homes, &lang)?;
+                lang.format("home.deleted", &[("name", &name)])
+            }
+            Self::List => {
+                if homes.is_empty() {
+                    sender.send_message(
+                        TextComponent::text(&lang.text("home.empty"))
+                            .color_named(NamedColor::Yellow),
+                    );
+                    return Ok(0);
+                }
+                sender.send_message(
+                    TextComponent::text(&lang.text("home.list")).color_named(NamedColor::Green),
+                );
+                for home in homes {
+                    let (x, y, z) = home.location;
+                    let text = lang.format(
+                        "home.entry",
+                        &[
+                            ("name", &home.name),
+                            ("x", &format!("{x:.1}")),
+                            ("y", &format!("{y:.1}")),
+                            ("z", &format!("{z:.1}")),
+                        ],
+                    );
+                    sender.send_message(TextComponent::text(&text).color_named(NamedColor::Gray));
+                }
+                return Ok(1);
+            }
+            Self::Go => {
+                let home = &homes[find()?];
+                teleport_to(&server, &player, home.location, home.world.as_ref()).await?;
+                lang.format("home.teleported", &[("name", &name)])
+            }
         };
-
-        let pos = {
-            let state = state();
-            let Some(homes) = state.player_homes.get(&player_name) else {
-                let text = TextComponent::text("You have no homes!").color_named(NamedColor::Red);
-                return Err(CommandError::CommandFailed(text));
-            };
-            let Some(home) = homes.iter().find(|h| h.name == home_name) else {
-                let msg = format!("Home '{}' not found!", home_name);
-                let text = TextComponent::text(&msg).color_named(NamedColor::Red);
-                return Err(CommandError::CommandFailed(text));
-            };
-            home.location
-        };
-        player.teleport(pos, None, None, player.get_world()).await;
-        let msg = format!("Teleported to home '{}'!", home_name);
-        let text = TextComponent::text(&msg).color_named(NamedColor::Green);
-        player.send_system_message(text, false);
-        Ok(0)
+        sender.send_message(TextComponent::text(&message).color_named(NamedColor::Green));
+        Ok(1)
     }
 }
 
 pub async fn register(context: &Context) -> pumpkin_plugin_api::Result<()> {
-    context.register_permission(&Permission {
-        node: "vessentials:command.sethome".into(),
-        description: "Allows the player to set a home".into(),
-        default: PermissionDefault::Op(PermissionLevel::Zero),
-        children: Vec::new(),
-    })?;
-    context.register_permission(&Permission {
-        node: "vessentials:command.delhome".into(),
-        description: "Allows the player to delete a home".into(),
-        default: PermissionDefault::Op(PermissionLevel::Zero),
-        children: Vec::new(),
-    })?;
-    context.register_permission(&Permission {
-        node: "vessentials:command.listhomes".into(),
-        description: "Allows the player to list their homes".into(),
-        default: PermissionDefault::Op(PermissionLevel::Zero),
-        children: Vec::new(),
-    })?;
-    context.register_permission(&Permission {
-        node: "vessentials:command.home".into(),
-        description: "Allows the player to teleport to a home".into(),
-        default: PermissionDefault::Op(PermissionLevel::Zero),
-        children: Vec::new(),
-    })?;
-
-    // /sethome command with optional name argument
-    let sethome_command = Command::new(
-        &["sethome".to_string()],
-        "Set a home at your current location",
-    )
-    .then(
-        CommandNode::argument(
-            HOME_NAME_ARG,
-            &pumpkin_plugin_api::command_wit::ArgumentType::String(
-                pumpkin_plugin_api::command_wit::StringType::SingleWord,
-            ),
-        )
-        .execute(SetHomeCommand),
-    )
-    .execute(SetHomeCommand);
-    context
-        .register_command(sethome_command, "vessentials:command.sethome".into())
-        .await;
-
-    // /delhome command with optional name argument
-    let delhome_command = Command::new(&["delhome".to_string()], "Delete a home")
-        .then(
-            CommandNode::argument(
-                HOME_NAME_ARG,
-                &pumpkin_plugin_api::command_wit::ArgumentType::String(
-                    pumpkin_plugin_api::command_wit::StringType::SingleWord,
-                ),
-            )
-            .execute(DelHomeCommand),
-        )
-        .execute(DelHomeCommand);
-    context
-        .register_command(delhome_command, "vessentials:command.delhome".into())
-        .await;
-
-    // /listhomes command
-    let listhomes_command =
-        Command::new(&["listhomes".to_string()], "List all your homes").execute(ListHomesCommand);
-    context
-        .register_command(listhomes_command, "vessentials:command.listhomes".into())
-        .await;
-
-    // /home command with optional name argument
-    let home_command = Command::new(&["home".to_string()], "Teleport to a home")
-        .then(
-            CommandNode::argument(
-                HOME_NAME_ARG,
-                &pumpkin_plugin_api::command_wit::ArgumentType::String(
-                    pumpkin_plugin_api::command_wit::StringType::SingleWord,
-                ),
-            )
-            .execute(HomeCommand),
-        )
-        .execute(HomeCommand);
-    context
-        .register_command(home_command, "vessentials:command.home".into())
-        .await;
-
+    for handler in [
+        HomeCommand::Set,
+        HomeCommand::Delete,
+        HomeCommand::List,
+        HomeCommand::Go,
+    ] {
+        let name = handler.name();
+        let description = ENGLISH.text(&format!("command.{name}"));
+        let node = format!("vessentials:command.{name}");
+        context.register_permission(&Permission {
+            node: node.clone(),
+            description: description.clone(),
+            default: PermissionDefault::Allow,
+            children: Vec::new(),
+        })?;
+        let mut command = Command::new(&[name.into()], &description).execute(handler);
+        if !matches!(handler, HomeCommand::List) {
+            command = command.then(
+                CommandNode::argument(HOME_NAME_ARG, &ArgumentType::String(StringType::SingleWord))
+                    .execute(handler),
+            );
+        }
+        context.register_command(command, node).await;
+    }
     Ok(())
 }

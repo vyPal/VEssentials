@@ -1,7 +1,10 @@
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::{
+    path::Path,
+    sync::{LazyLock, Mutex, MutexGuard, OnceLock},
+};
 
 use pumpkin_plugin_api::{Context, Plugin, PluginMetadata};
-use tracing::*;
+use tracing::{error, info};
 
 use crate::{
     commands::{afk, fly, gamemode, home, teleport},
@@ -9,6 +12,7 @@ use crate::{
 };
 
 pub mod commands;
+mod i18n;
 pub mod utils;
 
 // WASI callbacks can run on different threads, even within one plugin instance.
@@ -50,19 +54,23 @@ impl Plugin for VEssentials {
     }
 
     async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
-        load_data(&context);
+        let folder = context.get_data_folder();
+        let data = Path::new(&folder);
+        load_data(data)?;
+        let lang = data.join("lang");
+        i18n::install(&lang)?;
         afk::register(&context).await?;
         fly::register(&context).await?;
         gamemode::register(&context).await?;
         teleport::register(&context).await?;
         home::register(&context).await?;
+        commands::reload::register(&context, lang).await?;
         info!("Commands registered!");
         Ok(())
     }
 
-    async fn on_unload(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
-        save_data(&context)?;
-        Ok(())
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+        save_data().inspect_err(|err| error!("{err}"))
     }
 }
 
